@@ -40,13 +40,24 @@ def load_questions(path: str) -> List[str]:
     return questions
 
 
-def evaluate(questions: List[str], persist_directory: str = config.DEFAULT_PERSIST_DIR, k: int = config.DEFAULT_RETRIEVAL_K) -> List[EvalResult]:
-    """Run each question through the pipeline and record whether it was answered."""
+def evaluate(
+    questions: List[str],
+    persist_directory: str = config.DEFAULT_PERSIST_DIR,
+    k: int = config.DEFAULT_RETRIEVAL_K,
+    candidate_k: int = config.RETRIEVAL_CANDIDATES_K,
+    use_reranker: bool = True,
+) -> List[EvalResult]:
+    """Run each question through the pipeline and record whether it was answered.
+
+    Run this once with use_reranker=True and once with False (same
+    questions, same persisted store) to compare answer coverage with and
+    without reranking.
+    """
     vectorstore = load_vector_store(persist_directory)
     results = []
 
     for question in questions:
-        chunks = retrieve(vectorstore, question, k=k)
+        chunks = retrieve(vectorstore, question, k=k, candidate_k=candidate_k, use_reranker=use_reranker)
         answer = generate_answer(chunks, question)
         answered = bool(chunks) and NO_ANSWER_MESSAGE not in answer
         results.append(

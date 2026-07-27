@@ -17,4 +17,14 @@ CHUNK_MAX_CHARACTERS = 3000
 CHUNK_NEW_AFTER_N_CHARS = 2400
 CHUNK_COMBINE_TEXT_UNDER_N_CHARS = 500
 
-DEFAULT_RETRIEVAL_K = 3
+DEFAULT_RETRIEVAL_K = int(os.getenv("RAG_RETRIEVAL_K", "3"))
+RETRIEVAL_CANDIDATES_K = int(os.getenv("RAG_RETRIEVAL_CANDIDATES_K", "20"))
+
+# Reranking: narrow RETRIEVAL_CANDIDATES_K vector-search hits down to
+# DEFAULT_RETRIEVAL_K before they go in the prompt. "bge" runs locally
+# (no API key); "cohere" calls Cohere's hosted rerank endpoint and needs
+# COHERE_API_KEY.
+RERANK_PROVIDER = os.getenv("RAG_RERANK_PROVIDER", "bge")
+BGE_RERANK_MODEL = os.getenv("RAG_BGE_RERANK_MODEL", "BAAI/bge-reranker-base")
+COHERE_API_KEY = os.getenv("COHERE_API_KEY")
+COHERE_RERANK_MODEL = os.getenv("RAG_COHERE_RERANK_MODEL", "rerank-english-v3.0")

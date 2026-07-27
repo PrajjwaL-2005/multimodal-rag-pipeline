@@ -19,14 +19,22 @@ def _cmd_ingest(args: argparse.Namespace) -> None:
 
 def _cmd_query(args: argparse.Namespace) -> None:
     vectorstore = load_vector_store(args.persist_dir)
-    chunks = retrieve(vectorstore, args.question, k=args.k)
+    chunks = retrieve(
+        vectorstore, args.question, k=args.k, candidate_k=args.candidates, use_reranker=not args.no_rerank
+    )
     answer = generate_answer(chunks, args.question)
     print(answer)
 
 
 def _cmd_eval(args: argparse.Namespace) -> None:
     questions = eval_.load_questions(args.questions_path)
-    results = eval_.evaluate(questions, persist_directory=args.persist_dir, k=args.k)
+    results = eval_.evaluate(
+        questions,
+        persist_directory=args.persist_dir,
+        k=args.k,
+        candidate_k=args.candidates,
+        use_reranker=not args.no_rerank,
+    )
     eval_.export_results(results, filename=args.output)
     print(eval_.summarize(results))
 
@@ -44,13 +52,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_query = subparsers.add_parser("query", help="retrieve context and generate an answer")
     p_query.add_argument("question")
     p_query.add_argument("--persist-dir", default=config.DEFAULT_PERSIST_DIR, help="Chroma persist directory")
-    p_query.add_argument("--k", type=int, default=config.DEFAULT_RETRIEVAL_K, help="number of chunks to retrieve")
+    p_query.add_argument("--k", type=int, default=config.DEFAULT_RETRIEVAL_K, help="number of chunks to keep after reranking")
+    p_query.add_argument(
+        "--candidates", type=int, default=config.RETRIEVAL_CANDIDATES_K, help="number of chunks to vector-search before reranking"
+    )
+    p_query.add_argument("--no-rerank", action="store_true", help="skip reranking, use raw vector-search top-k")
     p_query.set_defaults(func=_cmd_query)
 
     p_eval = subparsers.add_parser("eval", help="run a batch of questions and report answer coverage")
     p_eval.add_argument("questions_path", help="text file with numbered questions, one per line")
     p_eval.add_argument("--persist-dir", default=config.DEFAULT_PERSIST_DIR, help="Chroma persist directory")
-    p_eval.add_argument("--k", type=int, default=config.DEFAULT_RETRIEVAL_K, help="number of chunks to retrieve")
+    p_eval.add_argument("--k", type=int, default=config.DEFAULT_RETRIEVAL_K, help="number of chunks to keep after reranking")
+    p_eval.add_argument(
+        "--candidates", type=int, default=config.RETRIEVAL_CANDIDATES_K, help="number of chunks to vector-search before reranking"
+    )
+    p_eval.add_argument("--no-rerank", action="store_true", help="skip reranking, use raw vector-search top-k (for A/B comparison)")
     p_eval.add_argument("--output", default="eval_results.json", help="where to write results JSON")
     p_eval.set_defaults(func=_cmd_eval)
 

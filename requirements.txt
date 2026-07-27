@@ -1,0 +1,13 @@
+# Direct dependencies only. Transitive deps (torch, opencv, chromadb's own
+# deps, etc.) are resolved by pip from these. Regenerate a lockfile with
+# `pip freeze` per-environment if you need one, but don't commit it here -
+# the old version of this file was a 213-line `pip freeze` of one dev's
+# laptop and included appnope, which is macOS-only and hard-fails on Linux.
+langchain==0.3.27
+langchain-community==0.3.29
+langchain-core==0.3.75
+langchain-openai==0.3.32
+langchain-chroma==0.2.5
+chromadb==1.0.20
+unstructured[all-docs]==0.18.14
+python-dotenv==1.1.1

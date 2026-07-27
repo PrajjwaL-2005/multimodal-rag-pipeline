@@ -1,0 +1,36 @@
+# Byte-compiled / cache files
+__pycache__/
+*.py[cod]
+*.pyo
+
+.ipynb_checkpoints/
+
+# Virtual environment
+venv/
+ENV/
+.venv/
+env/
+env.bak/
+.env
+
+
+# Distribution / packaging
+*.egg-info/
+dist/
+build/
+
+# Logs
+*.log
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Pipeline outputs
+chroma_db/
+dbv*/
+chunks_export.json
+rag_results.json
+eval_results.json

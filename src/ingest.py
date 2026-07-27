@@ -1,9 +1,17 @@
 """Document ingestion: PDF -> partitioned elements -> chunks -> summarized
 Documents -> persisted Chroma vector store.
+
+Re-running this on the same PDF is cheap: each chunk's content is hashed,
+that hash is used as its Chroma document ID, and any hash already present
+in the store is skipped entirely - no re-summarizing (GPT-4o) and no
+re-embedding. Only genuinely new/changed chunks get processed, and those
+are summarized concurrently via asyncio instead of one at a time.
 """
+import asyncio
+import hashlib
 import json
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
@@ -17,16 +25,22 @@ from src import config
 logger = logging.getLogger(__name__)
 
 
-def partition_document(file_path: str) -> List[Any]:
-    """Extract elements (text, tables, images) from a PDF using unstructured."""
-    logger.info("Partitioning document: %s", file_path)
+def partition_document(file_path: str, strategy: str = config.PARTITION_STRATEGY) -> List[Any]:
+    """Extract elements (text, tables, images) from a PDF using unstructured.
+
+    strategy="hi_res" runs layout/OCR models for accurate table and image
+    extraction, but is slow. strategy="fast" just reads the PDF's embedded
+    text layer - no OCR, no image extraction - and is much quicker for
+    text-only, digitally-native PDFs.
+    """
+    logger.info("Partitioning document (strategy=%s): %s", strategy, file_path)
 
     elements = partition_pdf(
         filename=file_path,
-        strategy="hi_res",
-        infer_table_structure=True,
-        extract_image_block_types=["Image"],
-        extract_image_block_to_payload=True,
+        strategy=strategy,
+        infer_table_structure=strategy == "hi_res",
+        extract_image_block_types=["Image"] if strategy == "hi_res" else [],
+        extract_image_block_to_payload=strategy == "hi_res",
     )
 
     logger.info("Extracted %d elements", len(elements))
@@ -52,6 +66,7 @@ def separate_content_types(chunk: Any) -> Dict[str, Any]:
         "tables": [],
         "images": [],
         "types": ["text"],
+        "page_number": getattr(chunk.metadata, "page_number", None) if hasattr(chunk, "metadata") else None,
     }
 
     if hasattr(chunk, "metadata") and hasattr(chunk.metadata, "orig_elements"):
@@ -71,11 +86,31 @@ def separate_content_types(chunk: Any) -> Dict[str, Any]:
     return content_data
 
 
-def create_ai_enhanced_summary(text: str, tables: List[str], images: List[str]) -> str:
+def _chunk_hash(content_data: Dict[str, Any]) -> str:
+    """A stable content hash, used as the chunk's Chroma document ID.
+
+    Re-ingesting the same PDF reproduces the same hashes, so already-stored
+    chunks are recognized and skipped instead of being re-summarized/re-embedded.
+    """
+    payload = json.dumps(
+        {
+            "text": content_data["text"],
+            "tables": content_data["tables"],
+            "images": content_data["images"],
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _prepare_chunks(chunks: List[Any]) -> List[Tuple[Dict[str, Any], str]]:
+    """Extract content + a stable content hash for each chunk."""
+    return [(content_data, _chunk_hash(content_data)) for content_data in map(separate_content_types, chunks)]
+
+
+async def _create_ai_enhanced_summary_async(llm: ChatOpenAI, text: str, tables: List[str], images: List[str]) -> str:
     """Ask a vision-capable LLM for a searchable description of mixed content."""
     try:
-        llm = ChatOpenAI(model=config.LLM_MODEL, temperature=0)
-
         prompt_text = f"""You are creating a searchable description for document content retrieval.
 
         CONTENT TO ANALYZE:
@@ -112,7 +147,7 @@ def create_ai_enhanced_summary(text: str, tables: List[str], images: List[str]) 
                 }
             )
 
-        response = llm.invoke([HumanMessage(content=message_content)])
+        response = await llm.ainvoke([HumanMessage(content=message_content)])
         return response.content
 
     except Exception:
@@ -125,40 +160,48 @@ def create_ai_enhanced_summary(text: str, tables: List[str], images: List[str]) 
         return summary
 
 
-def summarise_chunks(chunks: List[Any]) -> List[Document]:
-    """Convert unstructured chunks into LangChain Documents, AI-summarizing
-    any chunk that contains a table or an image.
+async def summarise_chunks_async(
+    records: List[Tuple[Dict[str, Any], str]], concurrency: int = config.SUMMARY_CONCURRENCY
+) -> List[Document]:
+    """Summarize (content_data, chunk_hash) records into LangChain Documents,
+    AI-summarizing any chunk with a table or image, up to `concurrency` at once.
     """
-    logger.info("Summarizing %d chunks", len(chunks))
-    langchain_documents = []
+    llm = ChatOpenAI(model=config.LLM_MODEL, temperature=0)
+    semaphore = asyncio.Semaphore(concurrency)
 
-    for i, chunk in enumerate(chunks):
-        content_data = separate_content_types(chunk)
-        logger.debug("Chunk %d/%d types=%s", i + 1, len(chunks), content_data["types"])
-
+    async def process(content_data: Dict[str, Any], chunk_hash: str) -> Document:
         if content_data["tables"] or content_data["images"]:
-            enhanced_content = create_ai_enhanced_summary(
-                content_data["text"], content_data["tables"], content_data["images"]
-            )
+            async with semaphore:
+                enhanced_content = await _create_ai_enhanced_summary_async(
+                    llm, content_data["text"], content_data["tables"], content_data["images"]
+                )
         else:
             enhanced_content = content_data["text"]
 
-        doc = Document(
-            page_content=enhanced_content,
-            metadata={
-                "original_content": json.dumps(
-                    {
-                        "raw_text": content_data["text"],
-                        "tables_html": content_data["tables"],
-                        "images_base64": content_data["images"],
-                    }
-                )
-            },
-        )
-        langchain_documents.append(doc)
+        metadata: Dict[str, Any] = {
+            "chunk_hash": chunk_hash,
+            "original_content": json.dumps(
+                {
+                    "raw_text": content_data["text"],
+                    "tables_html": content_data["tables"],
+                    "images_base64": content_data["images"],
+                }
+            ),
+        }
+        if content_data.get("page_number") is not None:
+            metadata["page_number"] = content_data["page_number"]
 
-    logger.info("Processed %d chunks", len(langchain_documents))
-    return langchain_documents
+        return Document(page_content=enhanced_content, metadata=metadata)
+
+    logger.info("Summarizing %d new chunk(s), concurrency=%d", len(records), concurrency)
+    documents = await asyncio.gather(*(process(content_data, chunk_hash) for content_data, chunk_hash in records))
+    logger.info("Processed %d chunks", len(documents))
+    return list(documents)
+
+
+def summarise_chunks(records: List[Tuple[Dict[str, Any], str]], concurrency: int = config.SUMMARY_CONCURRENCY) -> List[Document]:
+    """Sync wrapper around summarise_chunks_async, for non-async callers."""
+    return asyncio.run(summarise_chunks_async(records, concurrency=concurrency))
 
 
 def export_chunks_to_json(chunks: List[Document], filename: str = "chunks_export.json") -> List[Dict[str, Any]]:
@@ -168,6 +211,8 @@ def export_chunks_to_json(chunks: List[Document], filename: str = "chunks_export
         export_data.append(
             {
                 "chunk_id": i + 1,
+                "chunk_hash": doc.metadata.get("chunk_hash"),
+                "page_number": doc.metadata.get("page_number"),
                 "enhanced_content": doc.page_content,
                 "metadata": {
                     "original_content": json.loads(doc.metadata.get("original_content", "{}"))
@@ -182,23 +227,51 @@ def export_chunks_to_json(chunks: List[Document], filename: str = "chunks_export
     return export_data
 
 
-def create_vector_store(documents: List[Document], persist_directory: str = config.DEFAULT_PERSIST_DIR) -> Chroma:
-    """Embed documents and persist them to a Chroma vector store."""
+def open_vector_store(persist_directory: str) -> Chroma:
     embedding_model = OpenAIEmbeddings(model=config.EMBEDDING_MODEL)
-
-    vectorstore = Chroma.from_documents(
-        documents=documents,
-        embedding=embedding_model,
+    return Chroma(
         persist_directory=persist_directory,
+        embedding_function=embedding_model,
         collection_metadata={"hnsw:space": "cosine"},
     )
-    logger.info("Vector store created and saved to %s", persist_directory)
-    return vectorstore
 
 
-def run_ingestion_pipeline(pdf_path: str, persist_directory: str = config.DEFAULT_PERSIST_DIR) -> Chroma:
-    """Run partition -> chunk -> summarize -> embed end to end for one PDF."""
-    elements = partition_document(pdf_path)
+def _existing_hashes(vectorstore: Chroma, hashes: List[str]) -> set:
+    """Which of these content hashes are already stored as document IDs."""
+    if not hashes:
+        return set()
+    result = vectorstore.get(ids=hashes)
+    return set(result.get("ids", []))
+
+
+def run_ingestion_pipeline(
+    pdf_path: str,
+    persist_directory: str = config.DEFAULT_PERSIST_DIR,
+    strategy: str = config.PARTITION_STRATEGY,
+) -> Chroma:
+    """Run partition -> chunk -> summarize -> embed end to end for one PDF,
+    skipping any chunk whose content hash is already in the vector store.
+    """
+    elements = partition_document(pdf_path, strategy=strategy)
     chunks = create_chunks_by_title(elements)
-    summarised_chunks = summarise_chunks(chunks)
-    return create_vector_store(summarised_chunks, persist_directory=persist_directory)
+    records = _prepare_chunks(chunks)
+
+    vectorstore = open_vector_store(persist_directory)
+    existing = _existing_hashes(vectorstore, [chunk_hash for _, chunk_hash in records])
+    new_records = [(content_data, chunk_hash) for content_data, chunk_hash in records if chunk_hash not in existing]
+
+    logger.info(
+        "%d/%d chunks already embedded, summarizing %d new chunk(s)",
+        len(records) - len(new_records),
+        len(records),
+        len(new_records),
+    )
+
+    if not new_records:
+        return vectorstore
+
+    new_documents = summarise_chunks(new_records)
+    ids = [doc.metadata["chunk_hash"] for doc in new_documents]
+    vectorstore.add_documents(new_documents, ids=ids)
+    logger.info("Added %d new chunk(s) to %s", len(new_documents), persist_directory)
+    return vectorstore

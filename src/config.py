@@ -17,6 +17,17 @@ CHUNK_MAX_CHARACTERS = 3000
 CHUNK_NEW_AFTER_N_CHARS = 2400
 CHUNK_COMBINE_TEXT_UNDER_N_CHARS = 500
 
+# "hi_res" runs layout + OCR models to extract tables and images accurately,
+# but is slow. "fast" just pulls the PDF's embedded text layer - use it for
+# digitally-native, text-only PDFs where table/image extraction don't matter.
+PARTITION_STRATEGY = os.getenv("RAG_PARTITION_STRATEGY", "hi_res")
+
+# How many chunks to summarize concurrently with GPT-4o during ingestion.
+SUMMARY_CONCURRENCY = int(os.getenv("RAG_SUMMARY_CONCURRENCY", "5"))
+
+# Hard cap on images sent to the vision model per answer (cost/latency control).
+MAX_PROMPT_IMAGES = int(os.getenv("RAG_MAX_PROMPT_IMAGES", "4"))
+
 DEFAULT_RETRIEVAL_K = int(os.getenv("RAG_RETRIEVAL_K", "3"))
 RETRIEVAL_CANDIDATES_K = int(os.getenv("RAG_RETRIEVAL_CANDIDATES_K", "20"))
 

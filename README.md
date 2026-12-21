@@ -92,7 +92,7 @@ pip install cohere
 export RAG_RERANK_PROVIDER=cohere
 export COHERE_API_KEY=...
 ```
-`--no-rerank` on `query`/`eval` skips this step and falls back to raw vector-search top-k, useful
+`--no-rerank` on `query`/`eval` skips this step, and falls back to raw vector-search top-k, useful
 for A/B'ing the reranker's effect.
 
 ## Eval
